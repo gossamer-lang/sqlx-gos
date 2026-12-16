@@ -1,0 +1,452 @@
+use {
+    std::{database::sql, errors, time}
+    crate::{Db, atomic, dialect::Dialect}
+}
+
+/// A column type, which each dialect maps to one of its own types.
+#[derive(Debug, PartialEq)]
+pub enum Type {
+    /// The table's primary key: a 64-bit row id assigned by the database. The
+    /// default.
+    Id
+    /// The table's primary key: a UUIDv7 that sqlx generates before the insert
+    /// (`sqlx::insert_uuid`).
+    UuidId
+    /// A UUID, stored as hyphenated text.
+    Uuid
+    Text
+    Bool
+    /// A 64-bit integer.
+    Int
+    /// A 64-bit float.
+    Float
+    /// A point in time, stored as RFC 3339 text.
+    DateTime
+    /// Bytes; stored as base64 text if the database has no binary type.
+    Bytes
+}
+
+/// What deleting a row does to the rows that reference it.
+#[derive(Debug, PartialEq)]
+pub enum OnDelete {
+    /// `SetNull` for a column that can be NULL, `Restrict` for a `required`
+    /// one: an optional reference is cleared, and a required reference
+    /// prevents the delete.
+    Default
+    /// The delete is refused while any row references it.
+    Restrict
+    /// The rows that reference it are deleted too.
+    Cascade
+    /// The rows that reference it are kept, with the reference set to NULL.
+    SetNull
+}
+
+/// A column's reference to a row of `table`.
+#[derive(Debug, PartialEq)]
+pub struct Reference {
+    pub table: String
+    /// The referenced column of `table`; its primary key if empty.
+    pub column: String = ""
+    pub on_delete: OnDelete = OnDelete::Default
+}
+
+/// A column, in a new table or added to an existing one.
+#[derive(Debug, PartialEq)]
+pub struct Column {
+    pub name: String
+    pub ty: Type
+    /// Whether every row must have a value: `NOT NULL`.
+    pub required: bool = false
+    /// The row of another table, or of this one, that the column references.
+    pub references: Option<Reference> = None
+
+    /// The column, declared `NOT NULL`.
+    pub fn required(&self) -> Column {
+        let mut c = *self
+        c.required = true
+        c
+    }
+
+    /// The column, referencing a row of `table` by its primary key, or by
+    /// `column` if given: `column("author_id", Type::Int).references("auth_users")`.
+    /// The database refuses a value that matches no row of `table`.
+    pub fn references(&self, table: String, column: String = "", on_delete: OnDelete = OnDelete::Default) -> Column {
+        let mut c = *self
+        c.references = Some(Reference { table, column, on_delete })
+        c
+    }
+
+    /// What deleting a referenced row does to rows in this column, with
+    /// [`OnDelete::Default`] resolved.
+    pub fn on_delete(&self) -> OnDelete {
+        match self.references.map(|r| r.on_delete).unwrap_or(OnDelete::Default) {
+            OnDelete::Default => if self.required { OnDelete::Restrict } else { OnDelete::SetNull }
+            other => other
+        }
+    }
+}
+
+/// A column named `name` of type `ty`.
+pub fn column(name: String, ty: Type) -> Column {
+    Column { name, ty }
+}
+
+/// One schema change, written once and rendered for each dialect.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    /// A table and its columns, created if it does not exist.
+    CreateTable(String, Vec<Column>)
+    DropTable(String)
+    /// A column added to a table, NULL in existing rows.
+    AddColumn(String, Column)
+    DropColumn(String, String)
+    /// An index over one column of a table.
+    CreateIndex(String, String)
+    DropIndex(String, String)
+    /// No two rows can have the same values in these columns.
+    Unique(String, Vec<String>)
+    DropUnique(String, Vec<String>)
+    /// SQL written for one driver, run on that driver and skipped on others,
+    /// so a migration can include a version for each driver.
+    Raw(String, String)
+}
+
+/// Steps applied together under an id that is unique in the program, such
+/// as `"auth.0001_initial"`.
+#[derive(Debug, PartialEq)]
+pub struct Migration {
+    pub id: String
+    pub steps: Vec<Step>
+}
+
+/// The table that records which migrations have run.
+pub const TABLE: String = "sqlx_migrations"
+
+/// The SQL statements for `step` on `d`, in order: none for a [`Step::Raw`]
+/// written for another driver, and more than one where a UUID key needs
+/// indexes.
+pub fn render(step: Step, d: Dialect) -> Result<Vec<String>, errors::Error> {
+    if let Step::CreateTable(table, columns) = step {
+        if columns.is_empty() {
+            return Err(errors::new(f"sqlx: table {table} is created with no column"))
+        }
+        let keys = columns.filter(|c| c.ty == Type::Id || c.ty == Type::UuidId)
+        if keys.len() > 1 {
+            return Err(errors::new(f"sqlx: table {table} has more than one key column"))
+        }
+        let mut defs: Vec<String> = #[]
+        for c in columns { defs.push(definition(table, c, d)?) }
+        let mut out = #[f"CREATE TABLE IF NOT EXISTS {table} ({defs.join(", ")})"]
+        if !d.references_indexed {
+            for c in columns.filter(|c| c.references.is_some()) {
+                out.extend(render(Step::CreateIndex(table, c.name), d)?)
+            }
+        }
+        if d.uuid_key_indexed {
+            for key in keys.filter(|c| c.ty == Type::UuidId) {
+                out.extend(render(Step::Unique(table, #[key.name]), d)?)
+                out.extend(render(Step::CreateIndex(table, key.name), d)?)
+            }
+        }
+        return Ok(out)
+    }
+    let sql = match step {
+        Step::CreateTable(_, _) => ""
+        Step::DropTable(table) => f"DROP TABLE IF EXISTS {table}"
+        Step::AddColumn(table, c) => {
+            if c.ty == Type::Id || c.ty == Type::UuidId {
+                return Err(errors::new(f"sqlx: {table}.{c.name}: a table's Id column is declared when it is created"))
+            }
+            if !d.caps.alter_table {
+                return Err(errors::new(f"sqlx: {d.name} cannot add a column to a table"))
+            }
+            let added = f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {definition(table, c, d)?}"
+            if c.references.is_some() && !d.references_indexed {
+                let mut out = #[added]
+                out.extend(render(Step::CreateIndex(table, c.name), d)?)
+                return Ok(out)
+            }
+            added
+        }
+        Step::DropColumn(table, name) => {
+            if !d.caps.alter_table {
+                return Err(errors::new(f"sqlx: {d.name} cannot drop a column from a table"))
+            }
+            f"ALTER TABLE {table} DROP COLUMN IF EXISTS {name}"
+        }
+        Step::CreateIndex(table, name) => {
+            if d.named_indexes {
+                f"CREATE INDEX IF NOT EXISTS {index_name(table, #[name], "idx")} ON {table} ({name})"
+            } else {
+                f"CREATE INDEX IF NOT EXISTS ON {table} ({name})"
+            }
+        }
+        Step::DropIndex(table, name) => {
+            if d.named_indexes {
+                f"DROP INDEX IF EXISTS {index_name(table, #[name], "idx")}"
+            } else {
+                f"DROP INDEX IF EXISTS ON {table} ({name})"
+            }
+        }
+        Step::Unique(table, names) => {
+            if !d.caps.unique {
+                return Err(errors::new(f"sqlx: {d.name} has no unique constraint"))
+            }
+            if d.named_indexes {
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {index_name(table, names, "key")} ON {table} ({names.join(", ")})"
+            } else {
+                f"CREATE UNIQUE INDEX IF NOT EXISTS ON {table} ({names.join(", ")})"
+            }
+        }
+        Step::DropUnique(table, names) => {
+            if d.named_indexes {
+                f"DROP INDEX IF EXISTS {index_name(table, names, "key")}"
+            } else {
+                f"DROP UNIQUE INDEX IF EXISTS ON {table} ({names.join(", ")})"
+            }
+        }
+        Step::Raw(driver, text) => {
+            if driver != d.name {
+                return Ok(#[])
+            }
+            text
+        }
+    }
+    Ok(#[sql])
+}
+
+// The declaration of column `c` of `table` on `d`: its type, then NOT NULL
+// and its reference.
+fn definition(table: String, c: Column, d: Dialect) -> Result<String, errors::Error> {
+    let mut out = f"{c.name} {type_name(c.ty, d)}"
+    if c.required && c.ty != Type::Id { out += " NOT NULL" }
+    if let Some(r) = c.references {
+        if !d.caps.foreign_keys {
+            return Err(errors::new(f"sqlx: {d.name} has no references between tables; {table}.{c.name} refers to {r.table}"))
+        }
+        if r.on_delete == OnDelete::SetNull && c.required {
+            return Err(errors::new(f"sqlx: {table}.{c.name} is required, so a delete cannot set it to NULL"))
+        }
+        out += f" REFERENCES {r.table}"
+        if r.column != "" { out += f" ({r.column})" }
+        out += match c.on_delete() {
+            OnDelete::Cascade => " ON DELETE CASCADE"
+            OnDelete::SetNull => " ON DELETE SET NULL"
+            OnDelete::Restrict | OnDelete::Default => " ON DELETE RESTRICT"
+        }
+    }
+    Ok(out)
+}
+
+/// The SQL type for `ty` on `d`.
+pub fn type_name(ty: Type, d: Dialect) -> String {
+    match ty {
+        Type::Id => d.id_type
+        Type::UuidId => d.uuid_key_type
+        Type::Uuid => d.uuid_type
+        Type::Text => d.text_type
+        Type::Bool => d.bool_type
+        Type::Int => d.int_type
+        Type::Float => d.float_type
+        Type::DateTime => d.datetime_type
+        Type::Bytes => d.bytes_type
+    }
+}
+
+fn index_name(table: String, columns: Vec<String>, suffix: String) -> String {
+    f"{table}_{columns.join("_")}_{suffix}"
+}
+
+/// Applies each pending migration in `migrations`, in order, and returns the
+/// ids applied. A migration's steps and its record are written in one
+/// transaction. On a dialect whose rollback cannot undo changes, the steps
+/// completed before a failure remain, so every step is safe to run again.
+pub fn run<D: sql::Driver>(db: &mut Db<D>, migrations: Vec<Migration>) -> Result<Vec<String>, errors::Error> {
+    let d = db.dialect()
+    let ids = migrations.map(|m| m.id)
+    for i in 0..ids.len() {
+        if ids[..i].contains(ids[i]) {
+            return Err(errors::new(f"sqlx: migration {ids[i]} is listed twice"))
+        }
+    }
+    let migrations = ordered(migrations)?
+    db.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} (id {d.text_type}, applied_at {d.text_type})", #[])?
+    for unique in render(Step::Unique(TABLE, #["id"]), d)? {
+        let _ = db.execute(unique, #[])?
+    }
+    let done = applied(db)?
+    let mut ran: Vec<String> = #[]
+    for m in migrations {
+        if done.contains(m.id) {
+            continue
+        }
+        let id = m.id
+        let mut statements: Vec<String> = #[]
+        for step in m.steps {
+            statements.extend(render(step, d)?)
+        }
+        let stamp = time::Time::now().utc().format_rfc3339()?
+        atomic(db, |tx| {
+            for text in statements {
+                tx.execute(text, #[]).map_err(|e| errors::wrap(e, f"sqlx: migration {id}"))?
+            }
+            tx.execute(f"INSERT INTO {TABLE} (id, applied_at) VALUES (?, ?)", #[sql::Value::Text(id), sql::Value::Text(stamp)])?
+            Ok(())
+        })?
+        ran.push(id)
+    }
+    Ok(ran)
+}
+
+/// `migrations` in an order they can run in: as listed, except that a
+/// migration that references or changes a table created by another runs after
+/// it, so apps can be listed in any order. Each app's migrations (the id before
+/// the first `.`) keep their order.
+pub fn ordered(migrations: Vec<Migration>) -> Result<Vec<Migration>, errors::Error> {
+    let creates = migrations.map(|m| m.steps.filter_map(|s| match s {
+        Step::CreateTable(t, _) => Some(t)
+        _ => None
+    }))
+    let needs = migrations.map(|m| {
+        let mut out: Vec<String> = #[]
+        for s in m.steps {
+            let named, cols = match s {
+                Step::CreateTable(_, cs) => ("", cs)
+                Step::AddColumn(t, c) => (t, #[c])
+                Step::DropTable(t) | Step::DropColumn(t, _) | Step::CreateIndex(t, _) | Step::DropIndex(t, _) => (t, #[])
+                Step::Unique(t, _) | Step::DropUnique(t, _) => (t, #[])
+                Step::Raw(_, _) => ("", #[])
+            }
+            if named != "" && !out.contains(named) { out.push(named) }
+            for c in cols {
+                if let Some(r) = c.references && !out.contains(r.table) { out.push(r.table) }
+            }
+        }
+        out
+    })
+    let app = |id: String| id.split(".").first().unwrap_or(id)
+    let n = migrations.len()
+    let mut placed: Vec<bool> = #[false; n]
+    let mut out: Vec<Migration> = #[]
+    while out.len() < n {
+        // The first migration, in listed order, that comes after every earlier
+        // one of its app and whose tables are created by migrations already
+        // placed, or by none listed here.
+        let ready = |i: i64| !placed[i] &&
+            (0..i).all(|j| placed[j] || app(migrations[j].id) != app(migrations[i].id)) &&
+            needs[i].all(|t| creates[i].contains(t) || (0..n).all(|j| j == i || placed[j] || !creates[j].contains(t)))
+        let Some(i) = (0..n).find(|i| ready(i)) else {
+            let stuck = (0..n).filter(|i| !placed[i]).map(|i| migrations[i].id).collect::<Vec<String>>()
+            return Err(errors::new(f"sqlx: migrations {stuck.join(", ")} need each other's tables in a cycle"))
+        }
+        placed[i] = true
+        out.push(migrations[i])
+    }
+    Ok(out)
+}
+
+/// The ids of the migrations that have run on `db`.
+pub fn applied<D: sql::Driver>(db: &mut Db<D>) -> Result<Vec<String>, errors::Error> {
+    let mut rows = db.query(f"SELECT id FROM {TABLE}", #[])?
+    let mut out: Vec<String> = #[]
+    while let Some(row) = rows.next_row()? {
+        out.push(row.get_text("id")?)
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::errors
+        super::{Migration, OnDelete, Step, Type, column, ordered, render}
+        crate::dialect::{postgres, terndb}
+    }
+
+    #[test]
+    fn a_table_renders_with_each_dialects_types() -> Result<(), errors::Error> {
+        let step = Step::CreateTable("users", #[column("id", Type::Id), column("email", Type::Text), column("joined", Type::DateTime), column("avatar", Type::Bytes)])
+        assert_eq(render(step, terndb())?, #["CREATE TABLE IF NOT EXISTS users (id INT64 PRIMARY KEY, email TEXT, joined DATETIME, avatar TEXT)"])
+        assert_eq(render(step, postgres())?, #["CREATE TABLE IF NOT EXISTS users (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, email TEXT, joined TIMESTAMPTZ, avatar BYTEA)"])
+        Ok(())
+    }
+
+    #[test]
+    fn indexes_are_named_only_where_the_dialect_names_them() -> Result<(), errors::Error> {
+        assert_eq(render(Step::Unique("users", #["email"]), terndb())?, #["CREATE UNIQUE INDEX IF NOT EXISTS ON users (email)"])
+        assert_eq(render(Step::Unique("users", #["email"]), postgres())?, #["CREATE UNIQUE INDEX IF NOT EXISTS users_email_key ON users (email)"])
+        assert_eq(render(Step::DropIndex("users", "age"), terndb())?, #["DROP INDEX IF EXISTS ON users (age)"])
+        assert_eq(render(Step::DropIndex("users", "age"), postgres())?, #["DROP INDEX IF EXISTS users_age_idx"])
+        Ok(())
+    }
+
+    #[test]
+    fn raw_steps_run_only_on_their_driver() -> Result<(), errors::Error> {
+        let step = Step::Raw("postgres", "CREATE EXTENSION IF NOT EXISTS citext")
+        assert_eq(render(step, postgres())?, #["CREATE EXTENSION IF NOT EXISTS citext"])
+        assert_eq(render(step, terndb())?, #[])
+        Ok(())
+    }
+
+    #[test]
+    fn a_uuid_key_is_native_where_the_database_has_one_and_indexed_where_not() -> Result<(), errors::Error> {
+        let step = Step::CreateTable("notes", #[column("id", Type::UuidId), column("owner", Type::Uuid)])
+        assert_eq(render(step, postgres())?, #["CREATE TABLE IF NOT EXISTS notes (id UUID PRIMARY KEY, owner UUID)"])
+        assert_eq(render(step, terndb())?, #[
+            "CREATE TABLE IF NOT EXISTS notes (id TEXT, owner TEXT)"
+            "CREATE UNIQUE INDEX IF NOT EXISTS ON notes (id)"
+            "CREATE INDEX IF NOT EXISTS ON notes (id)"
+        ])
+        assert(render(Step::CreateTable("t", #[column("a", Type::Id), column("b", Type::UuidId)]), terndb()).is_err())
+        Ok(())
+    }
+
+    #[test]
+    fn an_id_is_declared_with_its_table() {
+        assert(render(Step::AddColumn("users", column("id", Type::Id)), terndb()).is_err())
+        assert(render(Step::CreateTable("t", #[column("a", Type::Id), column("b", Type::Id)]), postgres()).is_err())
+    }
+
+    #[test]
+    fn a_reference_renders_with_its_delete_and_is_indexed_where_the_database_does_not() -> Result<(), errors::Error> {
+        let step = Step::CreateTable("posts", #[
+            column("id", Type::Id)
+            column("author", Type::Int).required().references("users")
+            column("editor", Type::Int).references("users")
+            column("topic", Type::Uuid).references("topics", column: "id", on_delete: OnDelete::Cascade)
+        ])
+        assert_eq(render(step, terndb())?, #["CREATE TABLE IF NOT EXISTS posts (id INT64 PRIMARY KEY, author INT64 NOT NULL REFERENCES users ON DELETE RESTRICT, editor INT64 REFERENCES users ON DELETE SET NULL, topic TEXT REFERENCES topics (id) ON DELETE CASCADE)"])
+        assert_eq(render(step, postgres())?, #[
+            "CREATE TABLE IF NOT EXISTS posts (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, author BIGINT NOT NULL REFERENCES users ON DELETE RESTRICT, editor BIGINT REFERENCES users ON DELETE SET NULL, topic UUID REFERENCES topics (id) ON DELETE CASCADE)"
+            "CREATE INDEX IF NOT EXISTS posts_author_idx ON posts (author)"
+            "CREATE INDEX IF NOT EXISTS posts_editor_idx ON posts (editor)"
+            "CREATE INDEX IF NOT EXISTS posts_topic_idx ON posts (topic)"
+        ])
+        assert_eq(render(Step::AddColumn("posts", column("reviewer", Type::Int).references("users")), postgres())?, #[
+            "ALTER TABLE posts ADD COLUMN IF NOT EXISTS reviewer BIGINT REFERENCES users ON DELETE SET NULL"
+            "CREATE INDEX IF NOT EXISTS posts_reviewer_idx ON posts (reviewer)"
+        ])
+        assert(render(Step::CreateTable("t", #[column("a", Type::Int).required().references("u", on_delete: OnDelete::SetNull)]), terndb()).is_err())
+        Ok(())
+    }
+
+    #[test]
+    fn the_default_delete_clears_an_optional_link_and_keeps_a_required_one() {
+        assert_eq(column("a", Type::Int).references("u").on_delete(), OnDelete::SetNull)
+        assert_eq(column("a", Type::Int).required().references("u").on_delete(), OnDelete::Restrict)
+        assert_eq(column("a", Type::Int).references("u", on_delete: OnDelete::Cascade).on_delete(), OnDelete::Cascade)
+    }
+
+    #[test]
+    fn a_migration_runs_after_the_one_that_creates_a_table_it_refers_to() -> Result<(), errors::Error> {
+        let posts = Migration { id: "blog.0001", steps: #[Step::CreateTable("posts", #[column("id", Type::Id), column("author", Type::Int).references("users")])] }
+        let users = Migration { id: "auth.0001", steps: #[Step::CreateTable("users", #[column("id", Type::Id)])] }
+        let other = Migration { id: "misc.0001", steps: #[Step::CreateTable("misc", #[column("id", Type::Id)])] }
+        assert_eq(ordered(#[posts, other, users])?.map(|m| m.id), #["misc.0001", "auth.0001", "blog.0001"])
+        assert_eq(ordered(#[users, posts, other])?.map(|m| m.id), #["auth.0001", "blog.0001", "misc.0001"])
+        let a = Migration { id: "a", steps: #[Step::CreateTable("a", #[column("b", Type::Int).references("b")])] }
+        let b = Migration { id: "b", steps: #[Step::CreateTable("b", #[column("a", Type::Int).references("a")])] }
+        assert(ordered(#[a, b]).is_err())
+        Ok(())
+    }
+}

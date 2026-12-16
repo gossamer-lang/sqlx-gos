@@ -1,0 +1,264 @@
+// The suite a driver and its dialect pass to work with sqlx: tables made by
+// migration steps, ids an insert answers, typed decoding of every column type
+// and of NULL, the query builder's comparisons, ordering, and window, unique
+// violations, transactions, references between tables and NOT NULL, LIKE,
+// and the column changes a migration makes.
+//
+// It works in tables whose names start with `sqlx_conformance_`, dropped
+// first and last, and answers the names of the checks it passed; the first
+// one that fails is the error.
+
+use {
+    std::{database::sql, errors, time, uuid}
+    crate::{Db, all, atomic, count, exec, fetch_one, fetch_optional, insert, insert_uuid, migrate, one, optional}
+    crate::migrate::{Migration, OnDelete, Step, Type, column}
+    crate::query::{Op, compare, delete, select, update}
+}
+
+const ITEMS: String = "sqlx_conformance_items"
+const PLAIN: String = "sqlx_conformance_plain"
+const NOTES: String = "sqlx_conformance_notes"
+const OWNERS: String = "sqlx_conformance_owners"
+const PETS: String = "sqlx_conformance_pets"
+const TAGS: String = "sqlx_conformance_tags"
+const KEEPERS: String = "sqlx_conformance_keepers"
+
+#[derive(Debug, Default, PartialEq)]
+struct Item {
+    id: i64
+    name: String
+    qty: i64
+    price: f64
+    active: bool
+    note: Option<String>
+    at: Option<String>
+    data: Option<Vec<u8>>
+}
+
+#[derive(Default)]
+struct Named {
+    id: i64
+    name: String
+}
+
+#[derive(Default)]
+struct Note {
+    id: String
+    body: String
+}
+
+#[derive(Default)]
+struct Widened {
+    id: i64
+    extra: Option<i64>
+}
+
+/// Runs the suite against `db`, answering the checks it passed in order.
+pub fn run<D: sql::Driver>(db: &mut Db<D>) -> Result<Vec<String>, errors::Error> {
+    let mut passed: Vec<String> = #[]
+    let result = checks(db, &mut passed)
+    let cleanup = drop_tables(db)
+    result?
+    cleanup?
+    Ok(passed)
+}
+
+fn drop_tables<D: sql::Driver>(db: &mut Db<D>) -> Result<(), errors::Error> {
+    let d = db.dialect()
+    // A table that refers to another goes first.
+    for table in #[PETS, TAGS, KEEPERS, OWNERS, ITEMS, PLAIN, NOTES] {
+        for text in migrate::render(Step::DropTable(table), d)? {
+            let _ = db.execute(text, #[])?
+        }
+    }
+    for id in #["sqlx_conformance.0001", "sqlx_conformance.0004"] {
+        let _ = db.execute(f"DELETE FROM {migrate::TABLE} WHERE id = ?", #[sql::Value::Text(id)])
+    }
+    Ok(())
+}
+
+fn check(passed: &mut Vec<String>, name: String, ok: bool, detail: String) -> Result<(), errors::Error> {
+    if !ok {
+        return Err(errors::new(f"sqlx conformance: {name}: {detail}"))
+    }
+    passed.push(name)
+    Ok(())
+}
+
+fn checks<D: sql::Driver>(db: &mut Db<D>, passed: &mut Vec<String>) -> Result<(), errors::Error> {
+    let d = db.dialect()
+    drop_tables(db)?
+
+    let schema = Migration {
+        id: "sqlx_conformance.0001"
+        steps: #[
+            Step::CreateTable(ITEMS, #[
+                column("id", Type::Id), column("name", Type::Text), column("qty", Type::Int)
+                column("price", Type::Float), column("active", Type::Bool), column("note", Type::Text)
+                column("at", Type::DateTime), column("data", Type::Bytes)
+            ])
+            Step::Unique(ITEMS, #["name"])
+            Step::CreateIndex(ITEMS, "qty")
+            Step::CreateTable(PLAIN, #[column("id", Type::Id), column("name", Type::Text)])
+            Step::CreateTable(NOTES, #[column("id", Type::UuidId), column("body", Type::Text)])
+        ]
+    }
+    let first = migrate::run(db, #[schema])?
+    check(passed, "migrate creates the tables", first == #["sqlx_conformance.0001"], f"applied {first}")?
+    let again = migrate::run(db, #[schema])?
+    check(passed, "migrate applies a migration once", again.is_empty(), f"applied {again} again")?
+
+    let a = insert(db, crate::query::insert(ITEMS).set("name", "apple").set("qty", 3).set("price", 1.5)
+        .set("active", true).set("note", "red").set("at", "2026-01-02T03:04:05Z").set("data", #[1u8, 2u8, 255u8]))?
+    let b = insert(db, crate::query::insert(ITEMS).set("name", "bread").set("qty", 1).set("price", 2.25)
+        .set("active", false).set("note", None::<String>))?
+    let c = insert(db, crate::query::insert(ITEMS).set("name", "cheese").set("qty", 7).set("price", 9.0).set("active", true))?
+    check(passed, "insert answers increasing ids", a >= 1 && b > a && c > b, f"ids {a} {b} {c}")?
+
+    let apple = one::<Item>(db, select(ITEMS).where_eq("id", a))?
+    check(passed, "a row decodes into a struct", apple.name == "apple" && apple.qty == 3 && apple.price == 1.5 && apple.active, f"{apple:?}")?
+    let at = apple.at.and_then(|t| time::Time::parse_rfc3339(t).ok()).and_then(|t| t.utc().format_rfc3339().ok())
+    check(passed, "text and datetime decode", apple.note == Some("red") && at == Some("2026-01-02T03:04:05Z"), f"{apple.note:?} {apple.at:?}")?
+    check(passed, "bytes round-trip", apple.data == Some(#[1u8, 2u8, 255u8]), f"{apple.data:?}")?
+    let bread = one::<Item>(db, select(ITEMS).where_eq("name", "bread"))?
+    check(passed, "NULL decodes as None", bread.note.is_none() && bread.at.is_none() && bread.data.is_none(), f"{bread:?}")?
+    let dated = all::<Named>(db, select(ITEMS).columns(["id", "name"]).filter("at", Op::Lt, "2030-01-01T00:00:00Z"))?
+    let other = all::<Named>(db, select(ITEMS).columns(["id", "name"]).filter("note", Op::Ne, "green"))?
+    check(passed, "a comparison with NULL keeps no row", dated.map(|n| n.name) == #["apple"] && other.map(|n| n.name) == #["apple"], f"{dated.map(|n| n.name)} {other.map(|n| n.name)}")?
+
+    let named = all::<Named>(db, select(ITEMS).columns(["id", "name"]).filter("qty", Op::Ge, 2).order_by_desc("qty"))?
+    check(passed, "filter and order", named.map(|n| n.name) == #["cheese", "apple"], "")?
+    let window = all::<Named>(db, select(ITEMS).columns(["id", "name"]).order_by("id").limit(1).offset(1))?
+    check(passed, "limit and offset", window.map(|n| n.id) == #[b], "")?
+    let ordered = all::<Named>(db, select(ITEMS).columns(["id", "name"]).order_by("id"))?
+    check(passed, "order by id", ordered.map(|n| n.id) == #[a, b, c], "")?
+    check(passed, "count", count(db, crate::query::count(ITEMS).where_eq("active", true))? == 2, "")?
+    check(passed, "optional finds no row", optional::<Item>(db, select(ITEMS).where_eq("name", "nothing"))?.is_none(), "")?
+    check(passed, "one refuses no row", one::<Item>(db, select(ITEMS).where_eq("name", "nothing")).is_err(), "")?
+
+    let by_id = select(ITEMS).columns(["id", "name"]).where_eq("id", 0).sql(d)
+    let fetched = fetch_one::<Named>(db, by_id, #[sql::Value::Int(b)])?
+    check(passed, "fixed SQL decodes a row", fetched.id == b && fetched.name == "bread", f"{fetched.id} {fetched.name}")?
+    check(passed, "fixed SQL finds no row", fetch_optional::<Named>(db, by_id, #[sql::Value::Int(c + 100)])?.is_none(), "")?
+    let mut raw_rows = db.fetch(by_id, #[sql::Value::Int(a)])?
+    let raw_name = match raw_rows.next_row()? {
+        Some(row) => row.get_text("name")?
+        None => ""
+    }
+    check(passed, "fixed SQL reads by column", raw_name == "apple", raw_name)?
+
+    let changed = exec(db, update(ITEMS).set("qty", 4).set("note", "green").where_eq("id", a))?
+    let after = one::<Item>(db, select(ITEMS).where_eq("id", a))?
+    check(passed, "update", changed == 1 && after.qty == 4 && after.note == Some("green"), f"{changed} {after:?}")?
+
+    match insert(db, crate::query::insert(ITEMS).set("name", "apple").set("qty", 1).set("price", 1.0).set("active", true)) {
+        Ok(id) => check(passed, "a unique violation is refused", false, f"inserted {id}")?
+        Err(e) => check(passed, "a unique violation is refused", db.is_unique_violation(e), f"{e}")?
+    }
+
+    let kept = atomic(db, |tx| insert(tx, crate::query::insert(PLAIN).set("name", "committed")))?
+    let failed = atomic(db, |tx| {
+        let _ = insert(tx, crate::query::insert(PLAIN).set("name", "rolled back"))?
+        Err::<i64, errors::Error>(errors::new("stop"))
+    })
+    let rolled = optional::<Named>(db, select(PLAIN).where_eq("name", "rolled back"))?
+    check(passed, "a transaction commits", optional::<Named>(db, select(PLAIN).where_eq("id", kept))?.is_some(), "")?
+    check(passed, "a failed transaction reports its error", failed.is_err_and(|e| e.message() == "stop"), f"{failed:?}")?
+    if d.caps.transactions {
+        check(passed, "a rollback undoes", rolled.is_none(), "the row stayed")?
+    } else {
+        check(passed, "a rollback leaves completed statements", rolled.is_some(), "the row went")?
+    }
+
+    if d.caps.or {
+        let either = all::<Named>(db, select(ITEMS).columns(["id", "name"]).any(#[compare("name", Op::Eq, "apple"), compare("name", Op::Eq, "bread")]).order_by("id"))?
+        check(passed, "OR", either.map(|n| n.name) == #["apple", "bread"], "")?
+    } else {
+        check(passed, "OR is refused", select(ITEMS).any(#[compare("name", Op::Eq, "a")]).render(d).is_err(), "")?
+    }
+
+    if d.caps.alter_table {
+        let widen = Migration { id: "sqlx_conformance.0002", steps: #[Step::AddColumn(PLAIN, column("extra", Type::Int))] }
+        let _ = migrate::run(db, #[widen])?
+        let _ = exec(db, update(PLAIN).set("extra", 5).where_eq("id", kept))?
+        let w = one::<Widened>(db, select(PLAIN).where_eq("id", kept))?
+        check(passed, "add a column", w.extra == Some(5), "")?
+        let narrow = Migration { id: "sqlx_conformance.0003", steps: #[Step::DropColumn(PLAIN, "extra")] }
+        let _ = migrate::run(db, #[narrow])?
+        let gone = one::<Widened>(db, select(PLAIN).where_eq("id", kept))?
+        check(passed, "drop a column", gone.extra.is_none(), "")?
+        for id in #["sqlx_conformance.0002", "sqlx_conformance.0003"] {
+            let _ = exec(db, delete(migrate::TABLE).where_eq("id", id))?
+        }
+    }
+
+    let note_one = insert_uuid(db, crate::query::insert(NOTES).set("body", "one"))?
+    let note_two = insert_uuid(db, crate::query::insert(NOTES).set("body", "two"))?
+    let note = one::<Note>(db, select(NOTES).where_eq("id", note_two))?
+    check(passed, "a UUID key is made and found", note_one != note_two && note.body == "two" && uuid::is_valid(note.id), f"{note_one} {note_two} {note.id}")?
+    match exec(db, crate::query::insert(NOTES).set("id", note_one).set("body", "again")) {
+        Ok(n) => check(passed, "a UUID key is held by one row", false, f"inserted {n}")?
+        Err(e) => check(passed, "a UUID key is held by one row", db.is_unique_violation(e), f"{e}")?
+    }
+
+    let removed = exec(db, delete(ITEMS).where_eq("id", c))?
+    check(passed, "delete", removed == 1 && count(db, crate::query::count(ITEMS))? == 2, "")?
+
+    if d.caps.like {
+        let liked = all::<Named>(db, select(ITEMS).columns(["id", "name"]).filter("name", Op::Like, "%pp%"))?
+        check(passed, "LIKE", liked.map(|n| n.name) == #["apple"], "")?
+    }
+    if d.ilike != "" {
+        let found = all::<Named>(db, select(ITEMS).columns(["id", "name"]).filter("name", Op::ILike, crate::query::contains_pattern("REA")))?
+        check(passed, "ILIKE", found.map(|n| n.name) == #["bread"], "")?
+    }
+    if d.caps.foreign_keys {
+        references(db, passed)?
+    }
+    Ok(())
+}
+
+fn references<D: sql::Driver>(db: &mut Db<D>, passed: &mut Vec<String>) -> Result<(), errors::Error> {
+    let linked = Migration {
+        id: "sqlx_conformance.0004"
+        steps: #[
+            Step::CreateTable(OWNERS, #[column("id", Type::Id), column("name", Type::Text).required()])
+            Step::CreateTable(PETS, #[column("id", Type::Id), column("owner", Type::Int).required().references(OWNERS, on_delete: OnDelete::Cascade), column("name", Type::Text)])
+            Step::CreateTable(TAGS, #[column("id", Type::Id), column("owner", Type::Int).references(OWNERS), column("name", Type::Text)])
+            Step::CreateTable(KEEPERS, #[column("id", Type::Id), column("owner", Type::Int).required().references(OWNERS), column("name", Type::Text)])
+        ]
+    }
+    let _ = migrate::run(db, #[linked])?
+    match insert(db, crate::query::insert(OWNERS).set("name", None::<String>)) {
+        Ok(id) => check(passed, "a required column refuses NULL", false, f"inserted {id}")?
+        Err(e) => check(passed, "a required column refuses NULL", db.is_not_null_violation(e), f"{e}")?
+    }
+    let ann = insert(db, crate::query::insert(OWNERS).set("name", "ann"))?
+    match insert(db, crate::query::insert(PETS).set("owner", ann + 100).set("name", "ghost")) {
+        Ok(id) => check(passed, "a reference names a row that is there", false, f"inserted {id}")?
+        Err(e) => check(passed, "a reference names a row that is there", db.is_foreign_key_violation(e), f"{e}")?
+    }
+    let _ = insert(db, crate::query::insert(PETS).set("owner", ann).set("name", "rex"))?
+    let _ = insert(db, crate::query::insert(TAGS).set("owner", ann).set("name", "vip"))?
+    let keeper = insert(db, crate::query::insert(KEEPERS).set("owner", ann).set("name", "kim"))?
+    match exec(db, delete(OWNERS).where_eq("id", ann)) {
+        Ok(n) => check(passed, "a required reference keeps its row", false, f"deleted {n}")?
+        Err(e) => check(passed, "a required reference keeps its row", db.is_foreign_key_violation(e), f"{e}")?
+    }
+    let _ = exec(db, delete(KEEPERS).where_eq("id", keeper))?
+    let _ = exec(db, delete(OWNERS).where_eq("id", ann))?
+    check(passed, "a cascade deletes the rows that refer", count(db, crate::query::count(PETS))? == 0, "")?
+    let tags = count(db, crate::query::count(TAGS))?
+    check(passed, "an optional reference is cleared", tags == 1 && optional_owner(db)?.is_none(), f"{tags} tags")?
+    Ok(())
+}
+
+#[derive(Default)]
+struct Tag {
+    id: i64
+    owner: Option<i64>
+}
+
+fn optional_owner<D: sql::Driver>(db: &mut Db<D>) -> Result<Option<i64>, errors::Error> {
+    Ok(one::<Tag>(db, select(TAGS).columns(["id", "owner"]))?.owner)
+}

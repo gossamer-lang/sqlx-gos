@@ -1,0 +1,9 @@
+[project]
+id = "github.com/gossamer-lang/sqlx-gos"
+version = "0.1.0"
+gossamer-version = "^v0.93.0"
+authors = ["Dan Pozmanter"]
+license = "Apache 2.0"
+
+[lib]
+name = "sqlx"

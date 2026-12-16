@@ -1,0 +1,456 @@
+use {
+    std::{database::sql, encoding::base64, errors}
+    crate::dialect::{Dialect, placeholder}
+}
+
+/// A value a query can bind: the integer, float, text, bool, and byte types,
+/// an `Option` of one (`None` binds NULL), and `sql::Value` itself.
+pub trait Arg {
+    fn value(self) -> sql::Value
+}
+
+impl Arg for sql::Value {
+    fn value(self) -> sql::Value { self }
+}
+
+impl Arg for i64 {
+    fn value(self) -> sql::Value { sql::Value::Int(self) }
+}
+
+impl Arg for i32 {
+    fn value(self) -> sql::Value { sql::Value::Int(self as i64) }
+}
+
+impl Arg for f64 {
+    fn value(self) -> sql::Value { sql::Value::Float(self) }
+}
+
+impl Arg for bool {
+    fn value(self) -> sql::Value { sql::Value::Bool(self) }
+}
+
+impl Arg for String {
+    fn value(self) -> sql::Value { sql::Value::Text(self) }
+}
+
+impl Arg for Vec<u8> {
+    fn value(self) -> sql::Value { sql::Value::Blob(self) }
+}
+
+impl<T: Arg> Arg for Option<T> {
+    fn value(self) -> sql::Value {
+        match self {
+            Some(v) => v.value()
+            None => sql::Value::Null
+        }
+    }
+}
+
+/// A `LIKE` pattern that matches any text containing `text`. `%`, `_`, and
+/// `\` in `text` are escaped with `\` (LIKE's default escape character) so
+/// they match literally.
+pub fn contains_pattern(text: String) -> String {
+    let escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    f"%{escaped}%"
+}
+
+/// A comparison between a column and a value in a `WHERE` clause.
+#[derive(Debug, PartialEq)]
+pub enum Op {
+    Eq
+    Ne
+    Lt
+    Gt
+    Le
+    Ge
+    Like
+    /// Case-insensitive `LIKE`, where the dialect supports it.
+    ILike
+}
+
+impl Op {
+    fn sql(self) -> String {
+        match self {
+            Op::Eq => "="
+            Op::Ne => "!="
+            Op::Lt => "<"
+            Op::Gt => ">"
+            Op::Le => "<="
+            Op::Ge => ">="
+            Op::Like => "LIKE"
+            Op::ILike => "ILIKE"
+        }
+    }
+}
+
+/// One comparison, or a group of them joined by `OR`.
+#[derive(Debug, PartialEq)]
+pub enum Cond {
+    Compare(String, Op, sql::Value)
+    Any(Vec<Cond>)
+}
+
+/// The kind of query.
+#[derive(Debug, PartialEq)]
+pub enum Kind {
+    Select
+    Count
+    Insert
+    Update
+    Delete
+    Raw
+}
+
+/// A query built as a value and rendered for a dialect: a select, count,
+/// insert, update, or delete on one table, or SQL text written for one driver.
+/// Conditions are joined with `AND`.
+#[derive(Debug, PartialEq)]
+pub struct Query {
+    pub(package) kind: Kind
+    pub(package) table: String = ""
+    pub(package) columns: Vec<String> = #[]
+    pub(package) conds: Vec<Cond> = #[]
+    /// The columns and values an insert writes or an update sets.
+    pub(package) values: Vec<(String, sql::Value)> = #[]
+    /// `(column, ascending)` in sort order.
+    pub(package) order: Vec<(String, bool)> = #[]
+    pub(package) limit: Option<i64> = None
+    pub(package) offset: Option<i64> = None
+    /// The name of the primary key column an insert returns.
+    pub(package) id_column: String = "id"
+    /// Whether an insert reads back the key the database assigned.
+    pub(package) returns_id: bool = true
+    pub(package) driver: String = ""
+    pub(package) text: String = ""
+    pub(package) args: Vec<sql::Value> = #[]
+}
+
+/// A select of every column of `table`; `columns` limits it.
+pub fn select(table: String) -> Query {
+    Query { kind: Kind::Select, table }
+}
+
+/// A count of the rows of `table` that match the conditions.
+pub fn count(table: String) -> Query {
+    Query { kind: Kind::Count, table }
+}
+
+/// An insert of one row into `table`; `set` gives each column's value.
+pub fn insert(table: String) -> Query {
+    Query { kind: Kind::Insert, table }
+}
+
+/// An update of the rows of `table` that match the conditions.
+pub fn update(table: String) -> Query {
+    Query { kind: Kind::Update, table }
+}
+
+/// A delete of the rows of `table` that match the conditions.
+pub fn delete(table: String) -> Query {
+    Query { kind: Kind::Delete, table }
+}
+
+/// SQL text written for the driver `driver`, with `?` placeholders bound to
+/// `args` in order. Running it through another driver is an error.
+pub fn raw(driver: String, text: String, args: Vec<sql::Value>) -> Query {
+    Query { kind: Kind::Raw, driver, text, args }
+}
+
+impl Query {
+    /// The columns a select reads, in order.
+    pub fn columns(self, columns: [String]) -> Query {
+        let mut q = self
+        q.columns = columns.to_vec()
+        q
+    }
+
+    /// Matches rows where `column` compares to `value` by `op`.
+    pub fn filter<A: Arg>(self, column: String, op: Op, value: A) -> Query {
+        let mut q = self
+        q.conds.push(Cond::Compare(column, op, value.value()))
+        q
+    }
+
+    /// Matches rows where `column` equals `value`.
+    pub fn where_eq<A: Arg>(self, column: String, value: A) -> Query {
+        let mut q = self
+        q.conds.push(Cond::Compare(column, Op::Eq, value.value()))
+        q
+    }
+
+    /// Matches rows that meet at least one of `conds`; the dialect must
+    /// support `OR`.
+    pub fn any(self, conds: Vec<Cond>) -> Query {
+        let mut q = self
+        q.conds.push(Cond::Any(conds))
+        q
+    }
+
+    /// The value an insert writes to `column`, or an update sets it to.
+    pub fn set<A: Arg>(self, column: String, value: A) -> Query {
+        let mut q = self
+        q.values.push((column, value.value()))
+        q
+    }
+
+    /// Sorts by `column`, smallest first.
+    pub fn order_by(self, column: String) -> Query {
+        let mut q = self
+        q.order.push((column, true))
+        q
+    }
+
+    /// Sorts by `column`, largest first.
+    pub fn order_by_desc(self, column: String) -> Query {
+        let mut q = self
+        q.order.push((column, false))
+        q
+    }
+
+    /// Returns at most `n` rows.
+    pub fn limit(self, n: i64) -> Query {
+        let mut q = self
+        q.limit = Some(n)
+        q
+    }
+
+    /// Skips the first `n` rows.
+    pub fn offset(self, n: i64) -> Query {
+        let mut q = self
+        q.offset = Some(n)
+        q
+    }
+
+    /// The primary key column whose value an insert returns; `id` unless
+    /// set.
+    pub fn id_column(self, column: String) -> Query {
+        let mut q = self
+        q.id_column = column
+        q
+    }
+
+    /// A count of the rows this select matches, keeping its conditions and
+    /// dropping its columns, order, limit, and offset: the total for
+    /// pagination.
+    pub fn counted(self) -> Query {
+        Query { kind: Kind::Count, table: self.table, conds: self.conds }
+    }
+
+    /// Whether the query returns rows.
+    pub fn reads(self) -> bool {
+        self.kind == Kind::Select || self.kind == Kind::Count ||
+            (self.kind == Kind::Raw && self.text.trim_start().to_uppercase().starts_with("SELECT"))
+    }
+
+    /// The query's SQL for `dialect`, for a query whose shape is fixed at
+    /// compile time: `const BY_ID: String = comptime {
+    /// select("world").where_eq("id", 0).sql(dialect::postgres()) }` renders it
+    /// once, at compile time, and a call binds its arguments with
+    /// `sqlx::fetch_one`. A query the dialect cannot render is a bug, so it
+    /// panics, which in a `comptime` block fails the build.
+    pub fn sql(self, dialect: Dialect) -> String {
+        match self.render(dialect) {
+            Ok((text, _)) => text
+            Err(e) => panic(f"{e}")
+        }
+    }
+
+    /// The query's SQL for `dialect` and the arguments it binds, in order. A
+    /// comparison the dialect does not support is an error that names it.
+    /// Bytes bind as base64 text if the dialect has no binary type.
+    pub fn render(self, dialect: Dialect) -> Result<(String, Vec<sql::Value>), errors::Error> {
+        let text, args = self.render_raw(dialect)?
+        if !dialect.bytes_as_text {
+            return Ok((text, args))
+        }
+        let bound = args.map(|a| match a {
+            sql::Value::Blob(b) => sql::Value::Text(base64::encode(b))
+            other => other
+        })
+        Ok((text, bound))
+    }
+
+    fn render_raw(self, dialect: Dialect) -> Result<(String, Vec<sql::Value>), errors::Error> {
+        let mut args: Vec<sql::Value> = #[]
+        match self.kind {
+            Kind::Raw => {
+                if self.driver != dialect.name {
+                    return Err(errors::new(f"sqlx: this statement is written for the driver \"{self.driver}\", not \"{dialect.name}\""))
+                }
+                Ok((crate::dialect::rebind(self.text, dialect), self.args))
+            }
+            Kind::Select | Kind::Count => {
+                let what = if self.kind == Kind::Count {
+                    "COUNT(*)"
+                } else if self.columns.is_empty() {
+                    "*"
+                } else {
+                    self.columns.join(", ")
+                }
+                let mut text = f"SELECT {what} FROM {self.table}"
+                text += where_clause(self.conds, dialect, &mut args)?
+                if !self.order.is_empty() {
+                    let keys = self.order.map(|(c, asc)| if asc { c } else { c + " DESC" })
+                    text += " ORDER BY " + keys.join(", ")
+                }
+                if let Some(n) = self.limit { text += f" LIMIT {n}" }
+                if let Some(n) = self.offset { text += f" OFFSET {n}" }
+                Ok((text, args))
+            }
+            Kind::Insert => {
+                if self.values.is_empty() {
+                    return Err(errors::new(f"sqlx: an insert into {self.table} sets no column"))
+                }
+                let mut names: Vec<String> = #[]
+                let mut marks: Vec<String> = #[]
+                for (column, value) in self.values {
+                    names.push(column)
+                    args.push(value)
+                    marks.push(placeholder(dialect, args.len()))
+                }
+                let mut text = f"INSERT INTO {self.table} ({names.join(", ")}) VALUES ({marks.join(", ")})"
+                if dialect.caps.returning && self.returns_id { text += f" RETURNING {self.id_column}" }
+                Ok((text, args))
+            }
+            Kind::Update => {
+                if self.values.is_empty() {
+                    return Err(errors::new(f"sqlx: an update of {self.table} sets no column"))
+                }
+                let mut sets: Vec<String> = #[]
+                for (column, value) in self.values {
+                    args.push(value)
+                    sets.push(f"{column} = {placeholder(dialect, args.len())}")
+                }
+                let mut text = f"UPDATE {self.table} SET {sets.join(", ")}"
+                text += where_clause(self.conds, dialect, &mut args)?
+                Ok((text, args))
+            }
+            Kind::Delete => {
+                let mut text = f"DELETE FROM {self.table}"
+                text += where_clause(self.conds, dialect, &mut args)?
+                Ok((text, args))
+            }
+        }
+    }
+}
+
+/// An `OR` group of comparisons, for [`Query::any`].
+pub fn compare<A: Arg>(column: String, op: Op, value: A) -> Cond {
+    Cond::Compare(column, op, value.value())
+}
+
+fn where_clause(conds: Vec<Cond>, dialect: Dialect, args: &mut Vec<sql::Value>) -> Result<String, errors::Error> {
+    if conds.is_empty() {
+        return Ok("")
+    }
+    let mut parts: Vec<String> = #[]
+    for cond in conds {
+        parts.push(cond_sql(cond, dialect, args)?)
+    }
+    Ok(" WHERE " + parts.join(" AND "))
+}
+
+fn cond_sql(cond: Cond, dialect: Dialect, args: &mut Vec<sql::Value>) -> Result<String, errors::Error> {
+    match cond {
+        Cond::Compare(column, op, value) => {
+            if op == Op::Like && !dialect.caps.like {
+                return Err(errors::new(f"sqlx: {dialect.name} has no LIKE"))
+            }
+            if op == Op::ILike && dialect.ilike == "" {
+                return Err(errors::new(f"sqlx: {dialect.name} has no LIKE without regard to case"))
+            }
+            args.push(value)
+            let word = if op == Op::ILike { dialect.ilike } else { op.sql() }
+            Ok(f"{column} {word} {placeholder(dialect, args.len())}")
+        }
+        Cond::Any(group) => {
+            if !dialect.caps.or {
+                return Err(errors::new(f"sqlx: {dialect.name} has no OR"))
+            }
+            if group.is_empty() {
+                return Err(errors::new("sqlx: an OR group holds no condition"))
+            }
+            let mut parts: Vec<String> = #[]
+            for c in group {
+                parts.push(cond_sql(c, dialect, args)?)
+            }
+            Ok("(" + parts.join(" OR ") + ")")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::{database::sql, errors}
+        super::{Op, compare, contains_pattern, count, delete, insert, raw, select, update}
+        crate::dialect::{Caps, postgres, terndb}
+    }
+
+    #[test]
+    fn a_select_renders_for_each_dialect() -> Result<(), errors::Error> {
+        let q = select("users").columns(["id", "name"]).where_eq("email", "a@x").filter("age", Op::Ge, 18)
+            .order_by("name").order_by_desc("id").limit(10).offset(20)
+        let tern = q.render(terndb())?
+        assert_eq(tern.0, "SELECT id, name FROM users WHERE email = ? AND age >= ? ORDER BY name, id DESC LIMIT 10 OFFSET 20")
+        assert_eq(tern.1, #[sql::Value::Text("a@x"), sql::Value::Int(18)])
+        let pg = q.render(postgres())?
+        assert_eq(pg.0, "SELECT id, name FROM users WHERE email = $1 AND age >= $2 ORDER BY name, id DESC LIMIT 10 OFFSET 20")
+        Ok(())
+    }
+
+    #[test]
+    fn an_insert_answers_its_id_by_returning_only_where_the_dialect_has_it() -> Result<(), errors::Error> {
+        let q = insert("users").set("name", "ann").set("email", None::<String>)
+        assert_eq(q.render(terndb())?.0, "INSERT INTO users (name, email) VALUES (?, ?)")
+        let pg = q.render(postgres())?
+        assert_eq(pg.0, "INSERT INTO users (name, email) VALUES ($1, $2) RETURNING id")
+        assert_eq(pg.1, #[sql::Value::Text("ann"), sql::Value::Null])
+        Ok(())
+    }
+
+    #[test]
+    fn update_count_and_delete_number_their_arguments_in_order() -> Result<(), errors::Error> {
+        let up = update("users").set("name", "bo").where_eq("id", 7).render(postgres())?
+        assert_eq(up.0, "UPDATE users SET name = $1 WHERE id = $2")
+        assert_eq(count("users").where_eq("active", true).render(terndb())?.0, "SELECT COUNT(*) FROM users WHERE active = ?")
+        let page = select("users").columns(["id"]).where_eq("active", true).order_by("id").limit(10).offset(20)
+        assert_eq(page.counted().render(terndb())?.0, "SELECT COUNT(*) FROM users WHERE active = ?")
+        assert_eq(delete("users").where_eq("id", 3).render(postgres())?.0, "DELETE FROM users WHERE id = $1")
+        Ok(())
+    }
+
+    #[test]
+    fn or_and_like_render_only_where_the_dialect_has_them() -> Result<(), errors::Error> {
+        let mut bare = terndb()
+        bare.caps = Caps {}
+        bare.ilike = ""
+        let q = select("users").any(#[compare("name", Op::Eq, "a"), compare("name", Op::Like, "b%")])
+        assert(q.render(bare).is_err())
+        assert_eq(q.render(terndb())?.0, "SELECT * FROM users WHERE (name = ? OR name LIKE ?)")
+        assert_eq(q.render(postgres())?.0, "SELECT * FROM users WHERE (name = $1 OR name LIKE $2)")
+        assert(select("users").filter("name", Op::Like, "a%").render(bare).is_err())
+        assert_eq(select("users").filter("name", Op::ILike, contains_pattern("50%_a\\b")).render(postgres())?, (
+            "SELECT * FROM users WHERE name ILIKE $1", #[sql::Value::Text("%50\\%\\_a\\\\b%")]
+        ))
+        assert(select("users").filter("name", Op::ILike, "a").render(bare).is_err())
+        assert_eq(select("users").filter("name", Op::ILike, "a").render(terndb())?.0, "SELECT * FROM users WHERE name ILIKE ?")
+        Ok(())
+    }
+
+    const RENDERED: String = comptime { select("world").columns(["id", "randomnumber"]).where_eq("id", 0).sql(postgres()) }
+
+    #[test]
+    fn a_statement_renders_while_compiling() {
+        assert_eq(RENDERED, "SELECT id, randomnumber FROM world WHERE id = $1")
+        assert_eq(select("world").where_eq("id", 0).sql(terndb()), "SELECT * FROM world WHERE id = ?")
+    }
+
+    #[test]
+    fn raw_sql_runs_only_on_the_driver_it_was_written_for() -> Result<(), errors::Error> {
+        let q = raw("postgres", "SELECT * FROM t WHERE a = ?", #[sql::Value::Int(1)])
+        assert_eq(q.render(postgres())?.0, "SELECT * FROM t WHERE a = $1")
+        assert(q.render(terndb()).is_err())
+        Ok(())
+    }
+}

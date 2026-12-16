@@ -1,0 +1,573 @@
+// sqlx: typed queries over a `std::database::sql` driver, like Go's sqlx over
+// `database/sql`.
+//
+//   type Db = sqlx::Db<terndb::driver::Driver>
+//   let mut db = sqlx::open(terndb::driver::Driver {}, "terndb", "data")?
+//   let users = sqlx::all::<User>(&mut db, query::select("users").where_eq("active", true))?
+//
+// A `Db` is generic over its driver, so every call goes straight to the
+// driver's methods. Rows decode into a struct's fields by column name, each
+// parsed as the field's type, so an application only writes plain structs
+// (`#[derive(Default)]`), with no mapping code. Queries are values rendered
+// for the driver's dialect, and `migrate` creates and changes tables from
+// steps written once for every driver.
+
+use {
+    std::{database::sql, encoding::{base64, json}, errors, runtime, sync, uuid}
+    crate::{dialect, dialect::Dialect, query::Query}
+}
+
+/// A connection through the driver `D`, with its SQL dialect.
+pub struct Db<D: sql::Driver> {
+    driver: D
+    conn: D::Conn
+    /// Shared with the pool and every copy, so copying a `Db` copies no text.
+    dialect: Frozen<Dialect>
+    /// Whether a transaction is open on the connection.
+    in_tx: bool = false
+    /// The row id assigned by the most recent statement.
+    last_id: Option<i64> = None
+    /// Closes the connection, or returns it to its pool, when the last copy of
+    /// this value is dropped.
+    done: runtime::Guard
+}
+
+/// Opens a connection through `driver`, registered as `name`; sqlx renders
+/// queries in that driver's dialect. The connection closes when the last copy
+/// of the `Db` is dropped.
+pub fn open<D: sql::Driver>(driver: D, name: String, url: String) -> Result<Db<D>, errors::Error> {
+    let d = dialect::of(name)?
+    let conn = driver.open(url)?
+    let done = runtime::Guard::new(|| {
+        let _ = driver.close(conn)
+    })
+    Ok(Db { driver, conn, dialect: Frozen::new(d), done })
+}
+
+/// Connections shared between goroutines, each given out as a [`Db`].
+///
+/// A connection returns to the pool when the last copy of its `Db` is
+/// dropped, and keeps its prepared statements, which a driver stores in the
+/// connection's shared state. Idle connections wait in the shard of the worker
+/// thread that last used them, so a goroutine takes a connection from its own
+/// worker's shard without touching the others. A pool from [`pool`] has at
+/// most `size` connections open, and an `acquire` beyond that waits for one to
+/// be returned; a pool from [`worker_pool`] opens as many as goroutines use at
+/// once.
+pub struct Pool<D: sql::Driver> {
+    /// Every copy of the pool shares this value, so copying a pool only
+    /// increments a reference count.
+    state: Frozen<PoolState<D>>
+}
+
+struct PoolState<D: sql::Driver> {
+    driver: D
+    url: String
+    dialect: Frozen<Dialect>
+    idle: sync::Pool<D::Conn>
+    /// The most connections a bounded pool can have open at once.
+    open: Option<sync::Semaphore>
+    /// Closes the idle connections once the pool and every `Db` it gave out are
+    /// dropped; each `Db` keeps the state alive until its connection is
+    /// returned.
+    closer: runtime::Guard
+}
+
+fn pool_state<D: sql::Driver>(driver: D, url: String, dialect: Dialect, open: Option<sync::Semaphore>) -> PoolState<D> {
+    let idle: sync::Pool<D::Conn> = sync::Pool::new()
+    let closer = runtime::Guard::new(|| {
+        while let Some(conn) = idle.get() {
+            let _ = driver.close(conn)
+        }
+    })
+    PoolState { driver, url, dialect: Frozen::new(dialect), idle, open, closer }
+}
+
+/// A pool of up to `size` connections through `driver`, registered as
+/// `name`. Connections are opened when first needed.
+pub fn pool<D: sql::Driver>(driver: D, name: String, url: String, size: i64) -> Result<Pool<D>, errors::Error> {
+    if size < 1 {
+        return Err(errors::new(f"sqlx: a pool holds at least one connection, not {size}"))
+    }
+    let d = dialect::of(name)?
+    Ok(Pool { state: Frozen::new(pool_state(driver, url, d, Some(sync::Semaphore::new(size)))) })
+}
+
+/// A pool through `driver`, registered as `name`, that opens a new connection
+/// whenever none is idle. It suits databases whose connections are cheap to
+/// keep open, such as an embedded one: it keeps as many open as goroutines
+/// have used at the same time.
+pub fn worker_pool<D: sql::Driver>(driver: D, name: String, url: String) -> Result<Pool<D>, errors::Error> {
+    let d = dialect::of(name)?
+    Ok(Pool { state: Frozen::new(pool_state(driver, url, d, None)) })
+}
+
+impl<D: sql::Driver> Pool<D> {
+    /// A connection from the pool, opened if none is idle.
+    pub fn acquire(&self) -> Result<Db<D>, errors::Error> {
+        let state = self.state
+        let permit = match state.open {
+            Some(limit) => Some(limit.acquire())
+            None => None
+        }
+        let conn = match state.idle.get() {
+            Some(c) => c
+            None => state.driver.open(state.url)?
+        }
+        let done = runtime::Guard::new(|| {
+            state.idle.put(conn)
+            // The permit is returned with the connection, not before.
+            let _ = permit
+        })
+        Ok(Db { driver: state.driver, conn, dialect: state.dialect, done })
+    }
+
+    /// The SQL dialect of the pool's driver.
+    pub fn dialect(&self) -> Dialect {
+        self.state.dialect.get()
+    }
+}
+
+/// The rows a query returned, read one at a time.
+pub struct Rows<D: sql::Driver> {
+    driver: D
+    rows: D::Rows
+    cols: Vec<String>
+    done: bool = false
+}
+
+impl<D: sql::Driver> Rows<D> {
+    /// The column names, in order.
+    pub fn columns(&self) -> Vec<String> {
+        self.cols
+    }
+
+    /// The next row, or `None` after the last.
+    pub fn next_row(&mut self) -> Result<Option<Row>, errors::Error> {
+        match self.next_values()? {
+            Some(vals) => Ok(Some(Row { cols: self.cols, vals }))
+            None => Ok(None)
+        }
+    }
+
+    // The next row's values in column order; the rows are released to the
+    // driver after the last one is read.
+    fn next_values(&mut self) -> Result<Option<Vec<sql::Value>>, errors::Error> {
+        if self.done { return Ok(None) }
+        let next = self.driver.next_row(&mut self.rows)?
+        if next.is_none() {
+            self.done = true
+            self.driver.close_rows(self.rows)
+        }
+        Ok(next)
+    }
+}
+
+/// One row of a result, with its values read by column name.
+pub struct Row {
+    cols: Vec<String>
+    vals: Vec<sql::Value>
+}
+
+impl Row {
+    /// The value of `column`, which must exist in the row.
+    pub fn value(&self, column: String) -> Result<sql::Value, errors::Error> {
+        // The name usually matches exactly, so try that before ignoring
+        // case.
+        for i in 0..self.cols.len() {
+            if self.cols[i] == column { return Ok(self.vals[i]) }
+        }
+        let lower = column.to_lowercase()
+        for i in 0..self.cols.len() {
+            if self.cols[i].to_lowercase() == lower { return Ok(self.vals[i]) }
+        }
+        Err(errors::new(f"sqlx: the row has no column {column}"))
+    }
+
+    /// Whether `column` is NULL.
+    pub fn is_null(&self, column: String) -> bool {
+        match self.value(column) {
+            Ok(sql::Value::Null) => true
+            _ => false
+        }
+    }
+
+    /// `column` as an integer.
+    pub fn get_i64(&self, column: String) -> Result<i64, errors::Error> {
+        int_of(self.value(column)?, column)
+    }
+
+    /// `column` as a float.
+    pub fn get_f64(&self, column: String) -> Result<f64, errors::Error> {
+        float_of(self.value(column)?, column)
+    }
+
+    /// `column` as a bool.
+    pub fn get_bool(&self, column: String) -> Result<bool, errors::Error> {
+        bool_of(self.value(column)?, column)
+    }
+
+    /// `column` as text.
+    pub fn get_text(&self, column: String) -> Result<String, errors::Error> {
+        text_of(self.value(column)?, column)
+    }
+
+    /// `column` as bytes.
+    pub fn get_blob(&self, column: String) -> Result<Vec<u8>, errors::Error> {
+        match self.value(column)? {
+            sql::Value::Blob(b) => Ok(b)
+            sql::Value::Text(s) => Ok(s.as_bytes())
+            other => Err(mismatch(column, "bytes", other))
+        }
+    }
+}
+
+impl<D: sql::Driver> Db<D> {
+    /// The SQL dialect of the connection's driver.
+    pub fn dialect(&self) -> Dialect {
+        self.dialect.get()
+    }
+
+    /// Runs `text` with `?` placeholders bound to `args`, and returns the
+    /// number of rows changed. The placeholders are rewritten for the
+    /// dialect.
+    pub fn execute(&mut self, text: String, args: Vec<sql::Value>) -> Result<i64, errors::Error> {
+        self.run_rendered(dialect::rebind(text, self.dialect.get()), args)
+    }
+
+    /// Runs `text` with `?` placeholders bound to `args`, and returns its
+    /// rows.
+    pub fn query(&mut self, text: String, args: Vec<sql::Value>) -> Result<Rows<D>, errors::Error> {
+        self.read_rendered(dialect::rebind(text, self.dialect.get()), args)
+    }
+
+    /// Runs the SQL `text`, written in the driver's dialect and sent
+    /// unchanged, with `args` bound, and returns its rows.
+    pub fn fetch(&mut self, text: String, args: Vec<sql::Value>) -> Result<Rows<D>, errors::Error> {
+        self.read_rendered(text, args)
+    }
+
+    /// The row id assigned by the most recent statement on the connection.
+    pub fn last_insert_id(&self) -> Option<i64> {
+        self.last_id
+    }
+
+    /// Whether `e` is a unique constraint violation.
+    pub fn is_unique_violation(&self, e: errors::Error) -> bool {
+        f"{e}".contains(self.dialect.unique_violation)
+    }
+
+    /// Whether `e` is a foreign key violation, from a write or a delete.
+    pub fn is_foreign_key_violation(&self, e: errors::Error) -> bool {
+        self.dialect.foreign_key_violation != "" && f"{e}".contains(self.dialect.foreign_key_violation)
+    }
+
+    /// Whether `e` is a NOT NULL violation.
+    pub fn is_not_null_violation(&self, e: errors::Error) -> bool {
+        self.dialect.not_null_violation != "" && f"{e}".contains(self.dialect.not_null_violation)
+    }
+
+    fn run_rendered(&mut self, text: String, args: Vec<sql::Value>) -> Result<i64, errors::Error> {
+        let mut st = self.driver.prepare(&mut self.conn, text)?
+        let res = self.driver.execute(&mut st, args)
+        self.driver.close_stmt(st)
+        let done = res?
+        self.last_id = done.last_insert_id
+        Ok(done.rows_affected)
+    }
+
+    fn read_rendered(&mut self, text: String, args: Vec<sql::Value>) -> Result<Rows<D>, errors::Error> {
+        let mut st = self.driver.prepare(&mut self.conn, text)?
+        let res = self.driver.query(&mut st, args)
+        self.driver.close_stmt(st)
+        let rows = res?
+        Ok(Rows { driver: self.driver, rows, cols: self.driver.columns(rows) })
+    }
+
+    fn run_query(&mut self, q: Query) -> Result<i64, errors::Error> {
+        let text, args = q.render(self.dialect.get())?
+        self.run_rendered(text, args)
+    }
+
+    fn read_query(&mut self, q: Query) -> Result<Rows<D>, errors::Error> {
+        let text, args = q.render(self.dialect.get())?
+        self.read_rendered(text, args)
+    }
+}
+
+/// Every row `q` selects, each decoded into a `T`.
+pub fn all<T: Default, D: sql::Driver>(db: &mut Db<D>, q: Query) -> Result<Vec<T>, errors::Error> {
+    let mut rows = db.read_query(q)?
+    decode_rows::<T>(&mut rows, db.dialect)
+}
+
+/// The one row `q` selects; no rows, or more than one, is an error.
+pub fn one<T: Default, D: sql::Driver>(db: &mut Db<D>, q: Query) -> Result<T, errors::Error> {
+    optional::<T>(db, q)?.ok_or_else(|| errors::new("sqlx: the query selected no row"))
+}
+
+/// The row `q` selects, or `None`; more than one is an error.
+pub fn optional<T: Default, D: sql::Driver>(db: &mut Db<D>, q: Query) -> Result<Option<T>, errors::Error> {
+    let mut rows = db.read_query(q.limit(2))?
+    decode_single::<T>(&mut rows, db.dialect)
+}
+
+/// Every row the SQL `text` selects with `args` bound, each decoded into a
+/// `T`. The text is written in the driver's dialect and sent unchanged, like
+/// Rust's `sqlx::query_as` and Go's `sqlx.Select`; each connection prepares
+/// it once.
+pub fn fetch_all<T: Default, D: sql::Driver>(db: &mut Db<D>, text: String, args: Vec<sql::Value>) -> Result<Vec<T>, errors::Error> {
+    let mut rows = db.read_rendered(text, args)?
+    decode_rows::<T>(&mut rows, db.dialect)
+}
+
+/// The one row the SQL `text` selects with `args` bound, read as in
+/// [`fetch_all`]; no rows, or more than one, is an error.
+pub fn fetch_one<T: Default, D: sql::Driver>(db: &mut Db<D>, text: String, args: Vec<sql::Value>) -> Result<T, errors::Error> {
+    fetch_optional::<T>(db, text, args)?.ok_or_else(|| errors::new("sqlx: the query selected no row"))
+}
+
+/// The row the SQL `text` selects with `args` bound, or `None`; more than
+/// one is an error.
+pub fn fetch_optional<T: Default, D: sql::Driver>(db: &mut Db<D>, text: String, args: Vec<sql::Value>) -> Result<Option<T>, errors::Error> {
+    let mut rows = db.read_rendered(text, args)?
+    decode_single::<T>(&mut rows, db.dialect)
+}
+
+/// The result of `q`, a [`query::count`].
+pub fn count<D: sql::Driver>(db: &mut Db<D>, q: Query) -> Result<i64, errors::Error> {
+    let mut rows = db.read_query(q)?
+    match rows.next_values()? {
+        Some(vals) if !vals.is_empty() => int_of(vals[0], "count")
+        _ => Err(errors::new("sqlx: a count answered no row"))
+    }
+}
+
+/// Runs an update, a delete, or another statement that returns no rows, and
+/// returns the number of rows changed.
+pub fn exec<D: sql::Driver>(db: &mut Db<D>, q: Query) -> Result<i64, errors::Error> {
+    db.run_query(q)
+}
+
+/// Runs an insert of one row and returns its primary key: the connection's
+/// last insert id, or the key from `RETURNING` where the dialect supports
+/// it.
+pub fn insert<D: sql::Driver>(db: &mut Db<D>, q: Query) -> Result<i64, errors::Error> {
+    let id_column = q.id_column
+    if db.dialect.caps.returning {
+        let mut rows = db.read_query(q)?
+        return match rows.next_row()? {
+            Some(row) => row.get_i64(id_column)
+            None => Err(errors::new("sqlx: an insert answered no id"))
+        }
+    }
+    db.run_query(q)?
+    db.last_insert_id().ok_or_else(|| errors::new("sqlx: the insert was given no id"))
+}
+
+/// Runs an insert of one row into a table whose key is a
+/// [`migrate::Type::UuidId`], gives the row a new UUIDv7, and returns it. If
+/// the caller keeps the id and retries the insert, the key prevents a
+/// duplicate row.
+pub fn insert_uuid<D: sql::Driver>(db: &mut Db<D>, q: Query) -> Result<String, errors::Error> {
+    let id = uuid::v7()
+    let mut keyed = q.set(q.id_column, id)
+    keyed.returns_id = false
+    db.run_query(keyed)?
+    Ok(id)
+}
+
+/// Runs `f` in a transaction on `db`: commits if `f` returns `Ok`, and rolls
+/// back otherwise. If a transaction is already open, `f` joins it. On a dialect
+/// without `Caps.transactions`, other connections wait for it, and a rollback
+/// cannot undo the statements already run, so `f` must be safe to run
+/// again.
+pub fn atomic<R, D: sql::Driver>(db: &mut Db<D>, f: Fn(&mut Db<D>) -> Result<R, errors::Error>) -> Result<R, errors::Error> {
+    if db.in_tx {
+        return f(db)
+    }
+    db.driver.begin(&mut db.conn, sql::IsolationLevel::Default)?
+    db.in_tx = true
+    let result = f(db)
+    db.in_tx = false
+    match result {
+        Ok(v) => {
+            db.driver.commit(&mut db.conn)?
+            Ok(v)
+        }
+        Err(e) => {
+            // Report the error that stopped `f`; a rollback the dialect cannot
+            // perform only means the writes remain.
+            let _ = db.driver.rollback(&mut db.conn)
+            Err(e)
+        }
+    }
+}
+
+/// Each row of `rows` decoded into a `T`: each field reads the column with its
+/// name, as the field's type, and a field with no matching column keeps `T`'s
+/// default. A field of a type rows cannot hold directly (a time, an enum, a
+/// nested struct) is parsed from the column's text.
+fn decode_rows<T: Default, D: sql::Driver>(rows: &mut Rows<D>, d: Frozen<Dialect>) -> Result<Vec<T>, errors::Error> {
+    let at = field_columns::<T>(rows.cols)
+    let mut out: Vec<T> = #[]
+    while let Some(vals) = rows.next_values()? {
+        out.push(decode_row::<T>(vals, at, d)?)
+    }
+    Ok(out)
+}
+
+/// The one row of `rows` decoded into a `T`, or `None` if there are no rows;
+/// more than one row is an error.
+fn decode_single<T: Default, D: sql::Driver>(rows: &mut Rows<D>, d: Frozen<Dialect>) -> Result<Option<T>, errors::Error> {
+    let Some(vals) = rows.next_values()? else {
+        return Ok(None)
+    }
+    let t = decode_row::<T>(vals, field_columns::<T>(rows.cols), d)?
+    if rows.next_values()?.is_some() {
+        return Err(errors::new("sqlx: the query selected more than one row"))
+    }
+    Ok(Some(t))
+}
+
+/// For each field of `T` in order, the position in `cols` of the column with
+/// its name, or -1 if there is none. An exact match is tried first, then a
+/// case-insensitive one.
+fn field_columns<T>(cols: Vec<String>) -> Vec<i64> {
+    let mut at: Vec<i64> = #[]
+    for (name, _ty) in typeInfo::<T>() {
+        let exact = cols.iter().position(|c| c == name)
+        let found = match exact {
+            Some(p) => Some(p)
+            None => {
+                let lower = name.to_lowercase()
+                cols.iter().position(|c| c.to_lowercase() == lower)
+            }
+        }
+        at.push(found.map_or(-1, |p| p as i64))
+    }
+    at
+}
+
+/// One row's values decoded into a `T`, field `i` from column `at[i]`.
+fn decode_row<T: Default>(vals: Vec<sql::Value>, at: Vec<i64>, d: Frozen<Dialect>) -> Result<T, errors::Error> {
+    let mut t = T::default()
+    let mut by_text = false
+    let mut i = 0
+    for (name, ty) in typeInfo::<T>() {
+        let c = at[i]
+        i += 1
+        if c < 0 { continue }
+        let v = vals[c]
+        match ty {
+            "i64" => field_of(t, name) = int_of(v, name)?
+            "i32" => field_of(t, name) = narrow_i32(int_of(v, name)?, name)?
+            "f64" => field_of(t, name) = float_of(v, name)?
+            "bool" => field_of(t, name) = bool_of(v, name)?
+            "String" => field_of(t, name) = text_of(v, name)?
+            "Vec<u8>" => field_of(t, name) = bytes_of(v, d, name)?
+            "Option<i64>" => field_of(t, name) = if is_null(v) { None } else { Some(int_of(v, name)?) }
+            "Option<i32>" => field_of(t, name) = if is_null(v) { None } else { Some(narrow_i32(int_of(v, name)?, name)?) }
+            "Option<f64>" => field_of(t, name) = if is_null(v) { None } else { Some(float_of(v, name)?) }
+            "Option<bool>" => field_of(t, name) = if is_null(v) { None } else { Some(bool_of(v, name)?) }
+            "Option<String>" => field_of(t, name) = if is_null(v) { None } else { Some(text_of(v, name)?) }
+            "Option<Vec<u8>>" => field_of(t, name) = if is_null(v) { None } else { Some(bytes_of(v, d, name)?) }
+            _ => by_text = true
+        }
+    }
+    if by_text {
+        return decode_by_text::<T>(vals, at, d)
+    }
+    Ok(t)
+}
+
+// Decodes a row through JSON, for a `T` with a field of a type rows cannot
+// hold directly.
+fn decode_by_text<T>(vals: Vec<sql::Value>, at: Vec<i64>, d: Frozen<Dialect>) -> Result<T, errors::Error> {
+    let mut obj = json::parse("{}")?
+    let mut i = 0
+    for (name, ty) in typeInfo::<T>() {
+        let c = at[i]
+        i += 1
+        if c < 0 { continue }
+        let v = json_of(vals[c], ty, d).map_err(|e| errors::wrap(e, f"sqlx: column {name}"))?
+        json::set(&mut obj, name, v)
+    }
+    json::from_value::<T>(obj)
+}
+
+// A column value as JSON, for a field of type `ty`.
+fn json_of(v: sql::Value, ty: String, d: Frozen<Dialect>) -> Result<json::Value, errors::Error> {
+    let inner = if ty.starts_with("Option<") && ty.ends_with(">") { ty.substring(7, ty.byte_len() - 1) } else { ty }
+    match v {
+        sql::Value::Null => json::parse("null")
+        sql::Value::Bool(b) => json::to_value(b)
+        sql::Value::Int(n) => json::to_value(n)
+        sql::Value::Float(f) => json::to_value(f)
+        sql::Value::Text(s) => {
+            if inner == "Vec<u8>" && d.bytes_as_text { return json::to_value(base64::decode(s)?) }
+            json::to_value(s)
+        }
+        sql::Value::Blob(b) => json::to_value(b)
+    }
+}
+
+fn is_null(v: sql::Value) -> bool {
+    match v {
+        sql::Value::Null => true
+        _ => false
+    }
+}
+
+fn mismatch(column: String, want: String, got: sql::Value) -> errors::Error {
+    errors::new(f"sqlx: column {column}: expected {want}, found {got:?}")
+}
+
+fn int_of(v: sql::Value, column: String) -> Result<i64, errors::Error> {
+    match v {
+        sql::Value::Int(n) => Ok(n)
+        sql::Value::Bool(b) => Ok(if b { 1 } else { 0 })
+        sql::Value::Text(s) => s.to_i64().ok_or_else(|| mismatch(column, "an integer", v))
+        other => Err(mismatch(column, "an integer", other))
+    }
+}
+
+fn narrow_i32(n: i64, column: String) -> Result<i32, errors::Error> {
+    n.try_into().map_err(|_| errors::new(f"sqlx: column {column}: {n} does not fit an i32"))
+}
+
+fn float_of(v: sql::Value, column: String) -> Result<f64, errors::Error> {
+    match v {
+        sql::Value::Float(f) => Ok(f)
+        sql::Value::Int(n) => Ok(n as f64)
+        sql::Value::Text(s) => s.to_f64().ok_or_else(|| mismatch(column, "a float", v))
+        other => Err(mismatch(column, "a float", other))
+    }
+}
+
+fn bool_of(v: sql::Value, column: String) -> Result<bool, errors::Error> {
+    match v {
+        sql::Value::Bool(b) => Ok(b)
+        sql::Value::Int(n) => Ok(n != 0)
+        sql::Value::Text(s) => s.to_bool().ok_or_else(|| mismatch(column, "a bool", v))
+        other => Err(mismatch(column, "a bool", other))
+    }
+}
+
+fn text_of(v: sql::Value, column: String) -> Result<String, errors::Error> {
+    match v {
+        sql::Value::Text(s) => Ok(s)
+        sql::Value::Int(n) => Ok(n.to_string())
+        sql::Value::Float(f) => Ok(f.to_string())
+        sql::Value::Bool(b) => Ok(b.to_string())
+        other => Err(mismatch(column, "text", other))
+    }
+}
+
+fn bytes_of(v: sql::Value, d: Frozen<Dialect>, column: String) -> Result<Vec<u8>, errors::Error> {
+    match v {
+        sql::Value::Blob(b) => Ok(b)
+        sql::Value::Text(s) => if d.bytes_as_text { base64::decode(s) } else { Ok(s.as_bytes()) }
+        other => Err(mismatch(column, "bytes", other))
+    }
+}
