@@ -6,4 +6,4 @@ gossamer-version = "^v0.90.3"
 [dependencies]
 "github.com/gossamer-lang/sqlx-gos" = { path = "../.." }
 "terndb.db/terndb" = { git = "https://github.com/gossamer-lang/terndb", tag = "v0.5.0" }
-"github.com/gossamer-lang/pgsql-gos" = { git = "https://github.com/gossamer-lang/pgsql-gos", tag = "v0.2.1" }
+"github.com/gossamer-lang/pgsql-gos" = { git = "https://github.com/gossamer-lang/pgsql-gos", tag = "v0.2.0" }
