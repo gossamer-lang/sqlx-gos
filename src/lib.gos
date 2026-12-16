@@ -259,7 +259,9 @@ impl<D: sql::Driver> Db<D> {
 
     /// Whether `e` is a foreign key violation, from a write or a delete.
     pub fn is_foreign_key_violation(&self, e: errors::Error) -> bool {
-        self.dialect.foreign_key_violation != "" && f"{e}".contains(self.dialect.foreign_key_violation)
+        let text = f"{e}"
+        let reports = |code: String| code != "" && text.contains(code)
+        reports(self.dialect.foreign_key_violation) || reports(self.dialect.restrict_violation)
     }
 
     /// Whether `e` is a NOT NULL violation.

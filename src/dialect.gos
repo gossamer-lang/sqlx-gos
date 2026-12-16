@@ -64,6 +64,10 @@ pub struct Dialect {
     pub unique_violation: String
     /// Text an error reports when a write or a delete breaks a reference.
     pub foreign_key_violation: String = ""
+    /// Text an error reports when a delete breaks a `RESTRICT` reference, for
+    /// a database that reports that apart from `foreign_key_violation`; ""
+    /// where it does not.
+    pub restrict_violation: String = ""
     /// Text an error reports when a write leaves a required column NULL.
     pub not_null_violation: String = ""
     /// The database indexes a referring column itself; elsewhere a migration
@@ -131,6 +135,7 @@ pub fn postgres() -> Dialect {
         named_indexes: true
         unique_violation: "23505"
         foreign_key_violation: "23503"
+        restrict_violation: "23001"
         not_null_violation: "23502"
         ilike: "ILIKE"
     }
