@@ -29,6 +29,9 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: gos --version
+      - name: Fetch the integration suite's drivers
+        working-directory: tests/integration
+        run: gos fetch
       - name: Format and lint
         run: ./quick-check.sh
       - name: Check every release target
@@ -80,13 +83,13 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: gos --version
+      - name: Fetch the integration suite's drivers
+        working-directory: tests/integration
+        run: gos fetch
       - name: Test (VM)
         run: gos test .
       - name: Test (native)
         run: gos test --native .
-      - name: Fetch the integration suite's drivers
-        working-directory: tests/integration
-        run: gos fetch
       - name: Integration suite on terndb and PostgreSQL (VM)
         working-directory: tests/integration
         run: gos test .
